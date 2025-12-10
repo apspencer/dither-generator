@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebGL Dithered Gradient Generator</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script type="module">
+        import { Pane } from 'https://cdn.jsdelivr.net/npm/tweakpane@4.0.3/dist/tweakpane.min.js';
+        window.Pane = Pane;
+    </script>
+    <style>
+        :root {
+            --tp-blade-value-width: 70%;
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #111111;
+        }
+
+        #webgl-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background-color: #111111;
+        }
+
+        .tp-dfwv {
+            width: calc(100vw - 16px) !important;
+            max-width: 360px;
+        }
+
+        /* Hide collapse/expand buttons */
+        .tp-rotv_b {
+            display: none !important;
+        }
+
+        /* Prevent pointer events on folder titles (except for the main title which is draggable) */
+        .tp-fldv_t {
+            pointer-events: none !important;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="webgl-canvas"></canvas>
+    <script type="module">
+        // Settings
+        const settings = {
+            bgColor: '#111111',
+            inkColor: '#6c008d',
+            shape: 0,
+            pixelSize: 4,
+            speed: 0.05,
+            noiseScale: 4.0,
+            contrast: 0.5,
+            brightness: -0.65,
+            rippleSpeed: 0.30,
+            rippleThickness: 0.10
+        };
+
+        // Canvas setup - fullscreen
+        const canvas = document.getElementById('webgl-canvas');
+        
+        function updateCanvasSize() {
+            const w = window.innerWidth;
+            const h = window.innerHeight;
+            // Set renderer size (this sets canvas size internally)
+            if (typeof renderer !== 'undefined') {
+                renderer.setSize(w, h, false);
+                renderer.setPixelRatio(window.devicePixelRatio);
+            }
+            if (uniforms) {
+                // Use actual canvas pixel dimensions
+                uniforms.uResolution.value.set(canvas.width, canvas.height);
+            }
+        }
+
+        // Three.js setup with WebGL2
+        const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: false });
+        const renderer = new THREE.WebGLRenderer({ canvas, context: gl, antialias: true });
+        
+        // Click tracking
+        const MAX_CLICKS = 10;
+        const clickPositions = [];
+        const clickTimes = new Float32Array(MAX_CLICKS);
+        for (let i = 0; i < MAX_CLICKS; i++) {
+            clickPositions.push(new THREE.Vector2(-1, -1));
+        }
+        let clickIndex = 0;
+
+        // Vertex shader
+        const vertexShader = `
+            void main() {
+                gl_Position = vec4(position, 1.0);
+            }
+        `;
+
+        // Fragment shader - exact copy from the demo
+        const fragmentShader = `
+            precision highp float;
+
+            uniform vec3  uColor;
+            uniform vec3  uBgColor;
+            uniform vec2  uResolution;
+            uniform float uTime;
+            uniform float uPixelSize;
+            uniform float uSpeed;
+            uniform float uNoiseScale;
+            uniform float uContrast;
+            uniform float uBrightness;
+            uniform float uRippleSpeed;
+            uniform float uRippleThickness;
+            uniform int   uShapeType;
+
+            const int SHAPE_SQUARE   = 0;
+            const int SHAPE_CIRCLE   = 1;
+            const int SHAPE_TRIANGLE = 2;
+            const int SHAPE_DIAMOND  = 3;
+
+            const int MAX_CLICKS = 10;
+            uniform vec2  uClickPos[MAX_CLICKS];
+            uniform float uClickTimes[MAX_CLICKS];
+
+            // Bayer matrix helpers
+            float Bayer2(vec2 a) {
+                a = floor(a);
+                return fract(a.x / 2.0 + a.y * a.y * 0.75);
+            }
+
+            #define Bayer4(a) (Bayer2(0.5*(a))*0.25 + Bayer2(a))
+            #define Bayer8(a) (Bayer4(0.5*(a))*0.25 + Bayer2(a))
+
+            #define FBM_OCTAVES 5
+
+            // Hash and noise functions
+            float hash11(float n) { return fract(sin(n)*43758.5453); }
+
+            float vnoise(vec3 p) {
+                vec3 ip = floor(p);
+                vec3 fp = fract(p);
+
+                float n000 = hash11(dot(ip + vec3(0,0,0), vec3(1,57,113)));
+                float n100 = hash11(dot(ip + vec3(1,0,0), vec3(1,57,113)));
+                float n010 = hash11(dot(ip + vec3(0,1,0), vec3(1,57,113)));
+                float n110 = hash11(dot(ip + vec3(1,1,0), vec3(1,57,113)));
+                float n001 = hash11(dot(ip + vec3(0,0,1), vec3(1,57,113)));
+                float n101 = hash11(dot(ip + vec3(1,0,1), vec3(1,57,113)));
+                float n011 = hash11(dot(ip + vec3(0,1,1), vec3(1,57,113)));
+                float n111 = hash11(dot(ip + vec3(1,1,1), vec3(1,57,113)));
+
+                vec3 w = fp*fp*fp*(fp*(fp*6.0-15.0)+10.0); // smootherstep
+
+                float x00 = mix(n000, n100, w.x);
+                float x10 = mix(n010, n110, w.x);
+                float x01 = mix(n001, n101, w.x);
+                float x11 = mix(n011, n111, w.x);
+
+                float y0 = mix(x00, x10, w.y);
+                float y1 = mix(x01, x11, w.y);
+
+                return mix(y0, y1, w.z) * 2.0 - 1.0;
+            }
+
+            float fbm2(vec2 uv, float t) {
+                // Scale UV by noise scale parameter - matching original
+                vec3 p = vec3(uv * uNoiseScale, t);
+                float amp = 1.0;
+                float freq = 1.0;
+                float sum = 1.0;  // Original starts at 1
+
+                for (int i = 0; i < FBM_OCTAVES; ++i) {
+                    sum += amp * vnoise(p * freq);
+                    freq *= 1.25;  // FBM_LACUNARITY
+                    amp *= 1.0;    // FBM_GAIN
+                }
+                return sum * 0.5 + 0.5;
+            }
+
+            // Shape masks
+            float maskCircle(vec2 p, float cov) {
+                float r = sqrt(cov) * 0.25;
+                float d = length(p - 0.5) - r;
+                float aa = 0.5 * fwidth(d);
+                return cov * (1.0 - smoothstep(-aa, aa, d * 2.0));
+            }
+
+            float maskTriangle(vec2 p, vec2 id, float cov) {
+                bool flip = mod(id.x + id.y, 2.0) > 0.5;
+                if (flip) p.x = 1.0 - p.x;
+                float r = sqrt(cov);
+                float d = p.y - r*(1.0 - p.x);
+                float aa = fwidth(d);
+                return cov * clamp(0.5 - d/aa, 0.0, 1.0);
+            }
+
+            float maskDiamond(vec2 p, float cov) {
+                float r = sqrt(cov) * 0.564;
+                return step(abs(p.x - 0.49) + abs(p.y - 0.49), r);
+            }
+
+            void main() {
+                float pixelSize = uPixelSize;
+                vec2 fragCoord = gl_FragCoord.xy;
+
+                float aspectRatio = uResolution.x / uResolution.y;
+
+                // Pixel grid calculations using non-centered coords
+                vec2 pixelId = floor(fragCoord / pixelSize);
+                vec2 pixelUV = fract(fragCoord / pixelSize);
+
+                float cellPixelSize = 8.0 * pixelSize;
+                vec2 cellId = floor(fragCoord / cellPixelSize);
+                vec2 cellCoord = cellId * cellPixelSize;
+
+                // UV for noise: simple normalized coordinates
+                vec2 uv = cellCoord / uResolution;
+
+
+                // Animated fbm feed
+                float feed = fbm2(uv, uTime * uSpeed);
+                feed = feed * uContrast + uBrightness;
+
+                // Ripple clicks
+                float dampT = 1.0;
+                float dampR = 10.0;
+
+                for (int i = 0; i < MAX_CLICKS; ++i) {
+                    vec2 pos = uClickPos[i];
+                    if (pos.x < 0.0) continue;
+
+                    // Convert click position to same UV space
+                    vec2 cuv = pos / uResolution;
+
+                    float t = max(uTime - uClickTimes[i], 0.0);
+                    float r = distance(uv, cuv);
+
+                    float waveR = uRippleSpeed * t;
+                    float ring = exp(-pow((r - waveR) / uRippleThickness, 2.0));
+                    float atten = exp(-dampT * t) * exp(-dampR * r);
+                    feed = max(feed, ring * atten);
+                }
+
+                // Use non-centered fragCoord for Bayer to avoid negative indices
+                float bayer = Bayer8(gl_FragCoord.xy / uPixelSize) - 0.5;
+                float bw = step(0.5, feed + bayer);
+
+                // Mask selection
+                float coverage = bw;
+                float M;
+                if (uShapeType == SHAPE_CIRCLE)        M = maskCircle(pixelUV, coverage);
+                else if (uShapeType == SHAPE_TRIANGLE) M = maskTriangle(pixelUV, pixelId, coverage);
+                else if (uShapeType == SHAPE_DIAMOND)  M = maskDiamond(pixelUV, coverage);
+                else                                   M = coverage;
+
+                vec3 finalColor = mix(uBgColor, uColor, M);
+                gl_FragColor = vec4(finalColor, 1.0);
+            }
+        `;
+
+        // Uniforms
+        const uniforms = {
+            uResolution: { value: new THREE.Vector2() },
+            uTime: { value: 0 },
+            uColor: { value: new THREE.Color(settings.inkColor) },
+            uBgColor: { value: new THREE.Color(settings.bgColor) },
+            uPixelSize: { value: settings.pixelSize },
+            uSpeed: { value: settings.speed },
+            uNoiseScale: { value: settings.noiseScale },
+            uContrast: { value: settings.contrast },
+            uBrightness: { value: settings.brightness },
+            uRippleSpeed: { value: settings.rippleSpeed },
+            uRippleThickness: { value: settings.rippleThickness },
+            uShapeType: { value: settings.shape },
+            uClickPos: { value: clickPositions },
+            uClickTimes: { value: clickTimes }
+        };
+
+        // Scene setup
+        const scene = new THREE.Scene();
+        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+        const material = new THREE.ShaderMaterial({
+            vertexShader,
+            fragmentShader,
+            uniforms
+        });
+        scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material));
+
+        // Initialize
+        updateCanvasSize();
+        window.addEventListener('resize', updateCanvasSize);
+
+        // Animation loop
+        const clock = new THREE.Clock();
+        function animate() {
+            uniforms.uTime.value = clock.getElapsedTime();
+            renderer.render(scene, camera);
+            requestAnimationFrame(animate);
+        }
+        animate();
+
+        // Tweakpane UI
+        const pane = new window.Pane({ title: "Controls", expanded: true });
+
+        // Make Tweakpane draggable
+        const paneElement = pane.element;
+        const titleElement = paneElement.querySelector('.tp-rotv_t');
+        
+        let isDragging = false;
+        let currentX;
+        let currentY;
+        let initialX;
+        let initialY;
+        let xOffset = 0;
+        let yOffset = 0;
+
+        titleElement.style.cursor = 'move';
+
+        titleElement.addEventListener('mousedown', dragStart);
+        document.addEventListener('mousemove', drag);
+        document.addEventListener('mouseup', dragEnd);
+
+        function dragStart(e) {
+            initialX = e.clientX - xOffset;
+            initialY = e.clientY - yOffset;
+            isDragging = true;
+        }
+
+        function drag(e) {
+            if (isDragging) {
+                e.preventDefault();
+                currentX = e.clientX - initialX;
+                currentY = e.clientY - initialY;
+                xOffset = currentX;
+                yOffset = currentY;
+                setTranslate(currentX, currentY, paneElement);
+            }
+        }
+
+        function dragEnd(e) {
+            initialX = currentX;
+            initialY = currentY;
+            isDragging = false;
+        }
+
+        function setTranslate(xPos, yPos, el) {
+            el.style.transform = `translate3d(${xPos}px, ${yPos}px, 0)`;
+        }
+
+        // Colors folder
+        const colorsFolder = pane.addFolder({ title: "Colors", expanded: true });
+        colorsFolder.addBinding(settings, 'bgColor', {
+            label: 'Background',
+            view: 'color'
+        }).on('change', (ev) => {
+            uniforms.uBgColor.value.set(ev.value);
+        });
+
+        colorsFolder.addBinding(settings, 'inkColor', {
+            label: 'Dither',
+            view: 'color'
+        }).on('change', (ev) => {
+            uniforms.uColor.value.set(ev.value);
+        });
+
+        // Shape selector - create custom visible buttons
+        const shapeLabel = pane.addBlade({
+            view: 'separator'
+        });
+
+        // Create custom shape buttons container
+        const shapeButtonContainer = document.createElement('div');
+        shapeButtonContainer.style.cssText = `
+            padding: 8px 12px;
+            background: rgba(0,0,0,0.15);
+        `;
+
+        const shapeTitle = document.createElement('div');
+        shapeTitle.textContent = 'Shape';
+        shapeTitle.style.cssText = `
+            font-size: 10px;
+            color: rgba(255,255,255,0.5);
+            margin-bottom: 8px;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        `;
+        shapeButtonContainer.appendChild(shapeTitle);
+
+        const buttonGroup = document.createElement('div');
+        buttonGroup.style.cssText = `
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 4px;
+        `;
+
+        const shapes = [
+            { name: '■', value: 0, title: 'Square' },
+            { name: '●', value: 1, title: 'Circle' },
+            { name: '▲', value: 2, title: 'Triangle' },
+            { name: '◆', value: 3, title: 'Diamond' }
+        ];
+
+        let activeButton = null;
+
+        shapes.forEach((shape, index) => {
+            const btn = document.createElement('button');
+            btn.textContent = shape.name;
+            btn.title = shape.title;
+            btn.style.cssText = `
+                padding: 10px 6px;
+                background: ${index === 0 ? 'rgba(255,255,255,0.2)' : 'rgba(255,255,255,0.08)'};
+                border: 1px solid ${index === 0 ? 'rgba(255,255,255,0.3)' : 'rgba(255,255,255,0.15)'};
+                border-radius: 4px;
+                color: #fff;
+                font-size: 14px;
+                cursor: pointer;
+                transition: all 0.15s;
+                font-family: inherit;
+            `;
+
+            if (index === 0) activeButton = btn;
+
+            btn.addEventListener('click', () => {
+                settings.shape = shape.value;
+                uniforms.uShapeType.value = shape.value;
+                
+                // Update all button states
+                buttonGroup.querySelectorAll('button').forEach(b => {
+                    b.style.background = 'rgba(255,255,255,0.08)';
+                    b.style.borderColor = 'rgba(255,255,255,0.15)';
+                });
+                btn.style.background = 'rgba(255,255,255,0.2)';
+                btn.style.borderColor = 'rgba(255,255,255,0.3)';
+                activeButton = btn;
+            });
+
+            btn.addEventListener('mouseenter', () => {
+                if (btn !== activeButton) {
+                    btn.style.background = 'rgba(255,255,255,0.12)';
+                }
+            });
+
+            btn.addEventListener('mouseleave', () => {
+                if (btn !== activeButton) {
+                    btn.style.background = 'rgba(255,255,255,0.08)';
+                }
+            });
+
+            buttonGroup.appendChild(btn);
+        });
+
+        shapeButtonContainer.appendChild(buttonGroup);
+        
+        // Insert after the separator
+        const paneContainer = pane.element.querySelector('.tp-rotv_c');
+        paneContainer.appendChild(shapeButtonContainer);
+
+        // Settings folder
+        const settingsFolder = pane.addFolder({ title: "Dither Settings", expanded: true });
+        
+        settingsFolder.addBinding(settings, 'pixelSize', {
+            label: 'Pixel Size',
+            min: 2,
+            max: 12,
+            step: 1
+        }).on('change', (ev) => {
+            uniforms.uPixelSize.value = ev.value;
+        });
+
+        settingsFolder.addBinding(settings, 'speed', {
+            label: 'Speed',
+            min: 0,
+            max: 0.2,
+            step: 0.005
+        }).on('change', (ev) => {
+            uniforms.uSpeed.value = ev.value;
+        });
+
+        settingsFolder.addBinding(settings, 'noiseScale', {
+            label: 'Noise Scale',
+            min: 1,
+            max: 10,
+            step: 0.5
+        }).on('change', (ev) => {
+            uniforms.uNoiseScale.value = ev.value;
+        });
+
+        settingsFolder.addBinding(settings, 'contrast', {
+            label: 'Contrast',
+            min: 0.1,
+            max: 1,
+            step: 0.05
+        }).on('change', (ev) => {
+            uniforms.uContrast.value = ev.value;
+        });
+
+        settingsFolder.addBinding(settings, 'brightness', {
+            label: 'Brightness',
+            min: -1,
+            max: 0,
+            step: 0.05
+        }).on('change', (ev) => {
+            uniforms.uBrightness.value = ev.value;
+        });
+
+        // Export folder
+        const exportFolder = pane.addFolder({ title: "Export", expanded: true });
+        
+        exportFolder.addButton({
+            title: 'Export PNG'
+        }).on('click', () => {
+            const dataUrl = canvas.toDataURL('image/png');
+            const a = document.createElement('a');
+            a.href = dataUrl;
+            a.download = `bayer-dither-${Date.now()}.png`;
+            a.click();
+        });
+
+        exportFolder.addButton({
+            title: 'Export SVG'
+        }).on('click', () => {
+            const pixelSize = Math.max(2, Math.floor(uniforms.uPixelSize.value));
+            const w = canvas.width;
+            const h = canvas.height;
+            
+            // Read pixels
+            const pixels = new Uint8Array(w * h * 4);
+            gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+            
+            const bgHex = settings.bgColor;
+            const inkHex = settings.inkColor;
+            
+            let svg = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+<rect width="100%" height="100%" fill="${bgHex}"/>
+<g fill="${inkHex}">
+`;
+            
+            const shapeSize = pixelSize * 0.8;
+            
+            for (let y = 0; y < h; y += pixelSize) {
+                for (let x = 0; x < w; x += pixelSize) {
+                    const flippedY = h - 1 - y;
+                    const idx = (flippedY * w + x) * 4;
+                    const r = pixels[idx];
+                    const g = pixels[idx + 1];
+                    const b = pixels[idx + 2];
+                    
+                    // Check brightness
+                    const brightness = (r + g + b) / 3;
+                    if (brightness > 50) {
+                        const cx = x + pixelSize / 2;
+                        const cy = y + pixelSize / 2;
+                        
+                        if (settings.shape === 0) {
+                            svg += `<rect x="${cx - shapeSize/2}" y="${cy - shapeSize/2}" width="${shapeSize}" height="${shapeSize}"/>
+`;
+                        } else if (settings.shape === 1) {
+                            svg += `<circle cx="${cx}" cy="${cy}" r="${shapeSize/2}"/>
+`;
+                        } else if (settings.shape === 2) {
+                            const ht = shapeSize * 0.866;
+                            svg += `<polygon points="${cx},${cy - ht/2} ${cx - shapeSize/2},${cy + ht/2} ${cx + shapeSize/2},${cy + ht/2}"/>
+`;
+                        } else {
+                            const half = shapeSize / 2;
+                            svg += `<polygon points="${cx},${cy - half} ${cx + half},${cy} ${cx},${cy + half} ${cx - half},${cy}"/>
+`;
+                        }
+                    }
+                }
+            }
+            
+            svg += `</g>
+</svg>`;
+            
+            const blob = new Blob([svg], { type: 'image/svg+xml' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `bayer-dither-${Date.now()}.svg`;
+            a.click();
+            URL.revokeObjectURL(url);
+        });
+    </script>
+</body>
+</html>
